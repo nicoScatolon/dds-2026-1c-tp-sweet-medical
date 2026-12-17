@@ -7,10 +7,12 @@ import { EspecialidadService } from "./EspecialidadService.js";
 import { PracticaService } from "./PracticaService.js";
 import { objectIdSchema } from "../validations/commonValidations.js";
 import { SedeService } from "./SedeService.js";
+import {TipoUsuario} from "../domain/Enumerados/TipoUsuario.js";
 import {
     NotFoundError,
     ConflictError,
-    BadRequestError
+    BadRequestError,
+    ForbiddenError
 } from "../errors/AppErrors.js";
 import mongoose from 'mongoose';
 
@@ -67,7 +69,8 @@ export class MedicoService {
 
         const usuarioCreado = await this.usuarioService.crear({ //TODO se puede implementar un factory
             nombreUsuario: datosMedico.nombreUsuario,
-            password: datosMedico.password
+            password: datosMedico.password,
+            TipoUsuario: TipoUsuario.MEDICO
         });
 
         const medico = new Medico({
@@ -75,6 +78,7 @@ export class MedicoService {
             matricula: datosMedico.matricula,
             nombre: datosMedico.nombre
         });
+        medico._id = usuarioCreado._id
 
         return await this.medicoRepository.save(medico);
     }
@@ -82,34 +86,42 @@ export class MedicoService {
     async actualizar(id, datosMedico) {
         const validId = objectIdSchema.parse(String(id));
         const medicoExistente = await this.obtenerPorId(validId);
-        
-        if (medicoExistente.matricula !== datosMedico.matricula && await this.existeMatricula(datosMedico.matricula)) {
+
+        if (
+            datosMedico.matricula !== undefined &&
+            medicoExistente.matricula !== datosMedico.matricula &&
+            await this.existeMatricula(datosMedico.matricula)
+        ) {
             throw new ConflictError("Ya existe un médico con esa matrícula");
         }
 
-        const datosUsuario = {
-            nombreUsuario: datosMedico.nombreUsuario,
-            // Solo se actualiza la contraseña si se provee una nueva
-            ...(datosMedico.password ? { password: datosMedico.password } : {})
-        };
+        const datosUsuario = {};
+        if (datosMedico.nombreUsuario !== undefined) datosUsuario.nombreUsuario = datosMedico.nombreUsuario;
+        // Solo se actualiza la contraseña si se provee una nueva (junto con la actual, para verificarla)
+        if (datosMedico.passwordNueva) {
+            datosUsuario.passwordNueva = datosMedico.passwordNueva;
+            datosUsuario.passwordActual = datosMedico.passwordActual;
+        }
+        if (Object.keys(datosUsuario).length > 0) {
+            await this.usuarioService.actualizar(medicoExistente.usuario._id, datosUsuario);
+        }
 
-        await this.usuarioService.actualizar(medicoExistente.usuario._id,datosUsuario);
+        const datosMedicoParaActualizar = {};
+        if (datosMedico.matricula !== undefined) datosMedicoParaActualizar.matricula = datosMedico.matricula;
+        if (datosMedico.nombre !== undefined) datosMedicoParaActualizar.nombre = datosMedico.nombre;
 
-        const datosMedicoParaActualizar = {
-            matricula: datosMedico.matricula,
-            nombre: datosMedico.nombre
-        };
+        if (Object.keys(datosMedicoParaActualizar).length === 0) {
+            return await this.obtenerPorId(validId);
+        }
 
-        return await this.medicoRepository.update(validId,datosMedicoParaActualizar);
+        return await this.medicoRepository.update(validId, datosMedicoParaActualizar);
     }
 
     async eliminar(id) {
         const validId = objectIdSchema.parse(String(id));
-        const medico = await this.obtenerPorId(validId);
-        const usuario = await this.usuarioService.obtenerPorId(medico.usuario._id);
         
-        await this.usuarioService.eliminar(usuario._id);
-        return await this.medicoRepository.delete(medico._id);
+        await this.usuarioService.eliminar(validId);
+        return await this.medicoRepository.delete(validId);
     }
 
     async existeMatricula(matricula) {
@@ -119,60 +131,59 @@ export class MedicoService {
 
     // ======================= SERVICIOS =============================
 
-    async agregarServicios(medicoId, especialidades, practicas) {
+    async obtenerServicios(medicoId) {
+        const validMedicoId = objectIdSchema.parse(String(medicoId));
+        const medico = await this.obtenerPorId(validMedicoId);
+        return {
+            especialidades: medico.especialidades || [],
+            practicas: medico.practicas || []
+        };
+    }
+
+    async agregarServicio(medicoId, especialidad, practica) {
         const validMedicoId = objectIdSchema.parse(String(medicoId));
         const medico = await this.obtenerPorId(validMedicoId); // lanza NotFoundError si no existe
+        
+        if (especialidad) {
+            // Acoplamiento por ID de la genérica (viene del body como especialidadGenericaId)
+            const especialidadGenerica = await this.especialidadService.obtenerPorIdGenerica(especialidad.especialidadGenericaId);
+            // obtenerPorIdGenerica ya lanza NotFoundError si no existe
 
-        //Usaremos sesiones transaccionales. Si algo falla, se revierte completo y no se guardará nada.
-        const session = await mongoose.startSession()
-        session.startTransaction();
-
-        try{
-            for(const especialidad of especialidades){
-                if (especialidad) {
-                    const especialidadGenerica = await this.especialidadService.obtenerPorNombreGenerica(especialidad.nombre);
-                    if (!especialidadGenerica) {
-                        throw new NotFoundError(`La especialidad genérica '${especialidad.nombre}' no existe en el sistema.`);
-                    }
-                    if (medico.especialidadGenericaPertenece(especialidadGenerica._id)) {
-                        throw new BadRequestError("El medico ya tiene la especialidad: "+ especialidad.nombre)
-                    } 
-                    const especialidadCreada = await this.especialidadService.crear(especialidad,especialidadGenerica._id, session)
-                    medico.agregarEspecialidad(especialidadCreada);
-                }
-            }
-            
-            for(const practica of practicas){
-                if (practica) {
-                    const practicaGenerica = await this.practicaService.obtenerPorCodigoGenerica(practica.codigo);
-                    if (!practicaGenerica) {
-                        throw new NotFoundError(`La práctica genérica con código '${practica.codigo}' no existe en el sistema.`);
-                    }
-
-                    if (practicaGenerica.nombre.toLowerCase() !== practica.nombre.toLowerCase()) {
-                        throw new BadRequestError(`El código '${practica.codigo}' corresponde a la práctica '${practicaGenerica.nombre}', no a '${practica.nombre}'.`);
-                    }
-
-                    if (medico.practicaGenericaPertenece(practicaGenerica._id)) {
-                        throw new BadRequestError("El médico ya tiene asignada la práctica: " + practica.nombre);
-                    }
-
-                    const practicaCreada = await this.practicaService.crear(practica,practicaGenerica._id, session)
-                    medico.agregarPractica(practicaCreada);
-                }
+            if (medico.especialidadGenericaPertenece(especialidadGenerica._id)) {
+                throw new BadRequestError("El médico ya tiene asignada la especialidad: " + especialidadGenerica.nombre);
             }
 
-            const medicoGuardado = await this.medicoRepository.update(medico._id,medico, session);
-
-            await session.commitTransaction();
-            return medicoGuardado;
-
-        } catch(error){
-            await session.abortTransaction();
-            throw error;
-        } finally {
-            session.endSession();
+            // Inyectamos nombre desde la genérica — el cliente no lo envía
+            const especialidadCreada = await this.especialidadService.crear({
+                nombre: especialidadGenerica.nombre,
+                especialidadGenericaId: especialidad.especialidadGenericaId,
+                duracionTurnoEnMins: especialidad.duracionTurnoEnMins,
+                costo: especialidad.costo
+            }, especialidadGenerica._id);
+            medico.agregarEspecialidad(especialidadCreada);
         }
+
+        if (practica) {
+            // Acoplamiento por ID de la genérica (viene del body como practicaGenericaId)
+            const practicaGenerica = await this.practicaService.obtenerPorIdGenerica(practica.practicaGenericaId);
+            // obtenerPorIdGenerica ya lanza NotFoundError si no existe
+
+            if (medico.practicaGenericaPertenece(practicaGenerica._id)) {
+                throw new BadRequestError("El médico ya tiene asignada la práctica: " + practicaGenerica.nombre);
+            }
+
+            // Inyectamos nombre y codigo desde la genérica — el cliente no los envía
+            const practicaCreada = await this.practicaService.crear({
+                nombre: practicaGenerica.nombre,
+                codigo: practicaGenerica.codigo,
+                practicaGenericaId: practica.practicaGenericaId,
+                duracionTurnoEnMins: practica.duracionTurnoEnMins,
+                costo: practica.costo
+            }, practicaGenerica._id);
+            medico.agregarPractica(practicaCreada);
+        }
+
+        return await this.medicoRepository.update(medico._id, medico);
     }
 
     async modificarServicio(medicoId, especialidadId, practicaId, datosServicio) {
@@ -293,8 +304,8 @@ export class MedicoService {
     
     // ======================= DISPONIBILIDADES =============================
     async obtenerDisponibilidades(medicoId) {
-        const validMedicoId = objectIdSchema.parse(String(medicoId));
-        return await this.medicoRepository.getDisponibilidades(validMedicoId);
+        const validId = objectIdSchema.parse(String(medicoId));
+        return await this.medicoRepository.getDisponibilidades(validId);
     }
 
     async obtenerDisponibilidad(medicoId, dispoId) {
@@ -348,49 +359,93 @@ export class MedicoService {
         const dispo = medico.disponibilidades.find(d => String(d._id) === String(validDispoId));
         if (!dispo) throw new NotFoundError("Disponibilidad no encontrada");
 
-        const dispoCopia = this.obtenerDispoCopia(dispo); // Copia para pasarla al turno service
+        const dispoCopia = this.obtenerDispoCopia(dispo);
         
-        // asignar Sede
+        let hayCambios = false;
+
+        const tieneDuplicados = (arr) => new Set(arr).size !== arr.length;
+
+        // Asignar Sede
         if (datosDisponibilidad.sede !== undefined) {
-            const contieneSede = medico.sedes.some(s => String(s._id || s) === String(datosDisponibilidad.sede));
+            if (String(dispo.sede._id || dispo.sede) === String(datosDisponibilidad.sede)) {
+                throw new BadRequestError("La disponibilidad ya tiene asignada esta sede.");
+            }
             
+            const contieneSede = medico.sedes.some(s => String(s._id || s) === String(datosDisponibilidad.sede));
             if (!contieneSede) {
                 throw new BadRequestError("La sede enviada no está asignada al perfil de este médico.");
             }
             
             dispo.sede = datosDisponibilidad.sede;
+            hayCambios = true;
         }
 
-        // asignar Especialidades
+        // Asignar Especialidades
         if (datosDisponibilidad.especialidades !== undefined) {
-            const todasPertenecen = datosDisponibilidad.especialidades.every(espId => 
-                medico.especialidades.some(me => String(me._id || me) === String(espId))
-            );
-
-            if (!todasPertenecen) {
-                throw new BadRequestError("Una o más especialidades enviadas no están asignadas al perfil de este médico.");
+            if (tieneDuplicados(datosDisponibilidad.especialidades)) {
+                throw new BadRequestError("La lista de especialidades enviada contiene elementos repetidos.");
             }
 
-            dispo.especialidades = datosDisponibilidad.especialidades;
+            const especialidadesNuevasIds = datosDisponibilidad.especialidades.map(String);
+            const actualesIds = dispo.especialidades.map(e => String(e._id || e));
+
+            if (!this.arraysSonIguales(actualesIds, especialidadesNuevasIds)) {
+                const especialidadesObjetos = [];
+                const todasPertenecen = especialidadesNuevasIds.every(espId => {
+                    const me = medico.especialidades.find(me => String(me._id || me) === String(espId));
+                    if (me) especialidadesObjetos.push(me);
+                    return !!me;
+                });
+
+                if (!todasPertenecen) {
+                    throw new BadRequestError("Una o más especialidades enviadas no están asignadas al perfil de este médico.");
+                }
+
+                dispo.especialidades = especialidadesObjetos;
+                hayCambios = true;
+            }
         }
 
-        // asignar Prácticas
+        // Asignar Prácticas
         if (datosDisponibilidad.practicas !== undefined) {
-            const todasPertenecen = datosDisponibilidad.practicas.every(pracId => 
-                medico.practicas.some(mp => String(mp._id || mp) === String(pracId))
-            );
-
-            if (!todasPertenecen) {
-                throw new BadRequestError("Una o más prácticas enviadas no están asignadas al perfil de este médico.");
+            if (tieneDuplicados(datosDisponibilidad.practicas)) {
+                throw new BadRequestError("La lista de prácticas enviada contiene elementos repetidos.");
             }
 
-            dispo.practicas = datosDisponibilidad.practicas;
+            const practicasNuevasIds = datosDisponibilidad.practicas.map(String);
+            const actualesIds = dispo.practicas.map(p => String(p._id || p));
+
+            if (!this.arraysSonIguales(actualesIds, practicasNuevasIds)) {
+                const practicasObjetos = [];
+                const todasPertenecen = practicasNuevasIds.every(pracId => {
+                    const mp = medico.practicas.find(mp => String(mp._id || mp) === String(pracId));
+                    if (mp) practicasObjetos.push(mp);
+                    return !!mp;
+                });
+
+                if (!todasPertenecen) {
+                    throw new BadRequestError("Una o más prácticas enviadas no están asignadas al perfil de este médico.");
+                }
+
+                dispo.practicas = practicasObjetos;
+                hayCambios = true;
+            }
         }
         
+        if (!hayCambios) {
+            throw new BadRequestError("No se detectaron cambios para modificar la disponibilidad.");
+        }
+
         await this.turnoService.modificarTurnosDisponibilidad(dispo, dispoCopia);
 
         return await this.medicoRepository.update(validMedicoId, medico);
     }
+
+    arraysSonIguales = (arr1, arr2) => {
+        if (arr1.length !== arr2.length) return false;
+        const set2 = new Set(arr2);
+        return arr1.every(item => set2.has(item));
+    };
 
     obtenerDispoCopia(dispo){
         return new DisponibilidadHoraria({

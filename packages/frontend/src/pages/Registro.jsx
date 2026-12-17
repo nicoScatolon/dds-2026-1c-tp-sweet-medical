@@ -16,11 +16,13 @@ import {
 import Navbar from "../components/Navbar";
 import Footer from "../components/Footer";
 import {
-  getObrasSociales,
-  getPlanes,
-  getEspecialidadesGenericas,
+  registrarPacienteApi,
+  registrarMedicoApi,
+  getObrasSocialesApi,
+  getPlanesPorObraSocialApi,
   getSedes,
-} from "../mocks";
+} from "../api/api";
+import { extraerMensajeError } from "../api/errorUtils";
 
 const { Title, Text } = Typography;
 
@@ -80,37 +82,53 @@ function FormularioPaciente() {
   const [planes, setPlanes] = useState([]);
   const [obraSocialId, setObraSocialId] = useState(null);
   const [cargando, setCargando] = useState(false);
+  const [form] = Form.useForm();
 
   useEffect(() => {
-    getObrasSociales().then(setObrasSociales);
+    getObrasSocialesApi()
+      .then((res) => setObrasSociales(res.data ?? []))
+      .catch(() => message.error(t("registro.errorCargarObrasSociales")));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (obraSocialId == null) {
+    if (!obraSocialId) {
       setPlanes([]);
       return;
     }
-    getPlanes({ obraSocialId }).then(setPlanes);
+    getPlanesPorObraSocialApi(obraSocialId)
+      .then((res) => setPlanes(res.data ?? []))
+      .catch(() => setPlanes([]));
   }, [obraSocialId]);
 
-  const onFinish = () => {
+  const onFinish = async (values) => {
     setCargando(true);
-    setTimeout(() => {
+    try {
+      await registrarPacienteApi({
+        nombre: values.nombre,
+        dni: values.dni,
+        nombreUsuario: values.nombreUsuario,
+        password: values.password,
+        obraSocialId: values.obraSocialId,
+        planId: values.planId,
+      });
+      navigate("/login", { state: { successMessage: t("registro.successPaciente") } });
+    } catch (err) {
+      message.error(extraerMensajeError(err, t("registro.errorGenerico")));
+    } finally {
       setCargando(false);
-      message.success(t("registro.successPaciente"));
-      navigate("/login");
-    }, 400);
+    }
   };
 
   return (
-    <Form layout="vertical" onFinish={onFinish}>
-      <Form.Item name="nombre" label={t("registro.paciente.nombreLabel")} rules={[{ required: true, message: t("registro.paciente.errorNombre") }]}> 
+    <Form form={form} layout="vertical" onFinish={onFinish}>
+      <Form.Item name="nombre" label={t("registro.paciente.nombreLabel")} rules={[{ required: true, message: t("registro.paciente.errorNombre") }]}>
         <Input placeholder={t("registro.paciente.placeholderNombre")} />
       </Form.Item>
-      <Form.Item name="dni" label={t("registro.paciente.dniLabel")} rules={[{ required: true, message: t("registro.paciente.errorDni") }]}> 
-        <Input placeholder={t("registro.paciente.placeholderDni")} />
+      <Form.Item name="dni" label={t("registro.paciente.dniLabel")} rules={[{ required: true, message: t("registro.paciente.errorDni") }]}>
+        <Input type="number" placeholder={t("registro.paciente.placeholderDni")} />
       </Form.Item>
-      <Form.Item name="nombreUsuario" label={t("registro.paciente.usuarioLabel")} rules={[{ required: true, message: t("registro.paciente.errorUsuario") }]}> 
+      <Form.Item name="nombreUsuario" label={t("registro.paciente.usuarioLabel")} rules={[{ required: true, message: t("registro.paciente.errorUsuario") }]}>
         <Input placeholder={t("registro.paciente.placeholderUsuario")} autoComplete="username" />
       </Form.Item>
       <Form.Item
@@ -118,24 +136,43 @@ function FormularioPaciente() {
         label={t("registro.paciente.passwordLabel")}
         rules={[
           { required: true, message: t("registro.paciente.errorPassword") },
-          { min: 8, message: t("registro.paciente.errorPasswordMin") },
+          { min: 6, message: t("registro.paciente.errorPasswordMin") },
         ]}
       >
         <Input.Password autoComplete="new-password" placeholder={t("registro.paciente.placeholderPassword")} />
       </Form.Item>
-      <Form.Item name="obraSocialId" label={t("registro.paciente.obraSocialLabel")} rules={[{ required: true, message: t("registro.paciente.errorObraSocial") }]}> 
+      <Form.Item
+        name="confirmarPassword"
+        label={t("registro.confirmarPasswordLabel")}
+        dependencies={["password"]}
+        rules={[
+          { required: true, message: t("registro.errorConfirmarPassword") },
+          ({ getFieldValue }) => ({
+            validator(_, value) {
+              if (!value || getFieldValue("password") === value) {
+                return Promise.resolve();
+              }
+              return Promise.reject(new Error(t("registro.errorPasswordNoCoincide")));
+            },
+          }),
+        ]}
+      >
+        <Input.Password autoComplete="new-password" placeholder={t("registro.placeholderConfirmarPassword")} />
+      </Form.Item>
+      <Form.Item name="obraSocialId" label={t("registro.paciente.obraSocialLabel")}>
         <Select
           placeholder={t("registro.paciente.placeholderObraSocial")}
-          options={obrasSociales.map((o) => ({ value: o.id, label: o.nombre }))}
-          onChange={(v) => setObraSocialId(v)}
+          options={obrasSociales.map((o) => ({ value: o._id, label: o.nombre }))}
+          onChange={(v) => { setObraSocialId(v ?? null); }}
+          allowClear
         />
       </Form.Item>
       <Form.Item name="planId" label={t("registro.paciente.planLabel")}>
         <Select
           placeholder={planes.length ? t("registro.paciente.placeholderPlan") : t("registro.paciente.placeholderPlanFirst")}
-          allowClear
           disabled={!planes.length}
-          options={planes.map((p) => ({ value: p.id, label: p.nombre }))}
+          options={planes.map((p) => ({ value: p._id, label: p.nombre }))}
+          allowClear
         />
       </Form.Item>
       <Button type="primary" htmlType="submit" block loading={cargando}>
@@ -149,33 +186,43 @@ function FormularioMedico() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { message } = AntApp.useApp();
-  const [especialidades, setEspecialidades] = useState([]);
   const [sedes, setSedes] = useState([]);
   const [cargando, setCargando] = useState(false);
+  const [form] = Form.useForm();
 
   useEffect(() => {
-    getEspecialidadesGenericas().then(setEspecialidades);
-    getSedes().then(setSedes);
+    getSedes()
+      .then((res) => setSedes(res.data ?? []))
+      .catch(() => message.error(t("registro.errorCargarSedes")));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const onFinish = () => {
+  const onFinish = async (values) => {
     setCargando(true);
-    setTimeout(() => {
+    try {
+      await registrarMedicoApi({
+        nombre: values.nombre,
+        matricula: values.matricula,
+        nombreUsuario: values.nombreUsuario,
+        password: values.password,
+      });
+      navigate("/login", { state: { successMessage: t("registro.successMedico") } });
+    } catch (err) {
+      message.error(extraerMensajeError(err, t("registro.errorGenerico")));
+    } finally {
       setCargando(false);
-      message.success(t("registro.successMedico"));
-      navigate("/login");
-    }, 400);
+    }
   };
 
   return (
-    <Form layout="vertical" onFinish={onFinish}>
-      <Form.Item name="nombre" label={t("registro.medico.nombreLabel")} rules={[{ required: true, message: t("registro.medico.errorNombre") }]}> 
+    <Form form={form} layout="vertical" onFinish={onFinish}>
+      <Form.Item name="nombre" label={t("registro.medico.nombreLabel")} rules={[{ required: true, message: t("registro.medico.errorNombre") }]}>
         <Input placeholder={t("registro.medico.placeholderNombre")} />
       </Form.Item>
-      <Form.Item name="matricula" label={t("registro.medico.matriculaLabel")} rules={[{ required: true, message: t("registro.medico.errorMatricula") }]}> 
+      <Form.Item name="matricula" label={t("registro.medico.matriculaLabel")} rules={[{ required: true, message: t("registro.medico.errorMatricula") }]}>
         <Input placeholder={t("registro.medico.placeholderMatricula")} />
       </Form.Item>
-      <Form.Item name="nombreUsuario" label={t("registro.medico.usuarioLabel")} rules={[{ required: true, message: t("registro.medico.errorUsuario") }]}> 
+      <Form.Item name="nombreUsuario" label={t("registro.medico.usuarioLabel")} rules={[{ required: true, message: t("registro.medico.errorUsuario") }]}>
         <Input placeholder={t("registro.medico.placeholderUsuario")} autoComplete="username" />
       </Form.Item>
       <Form.Item
@@ -183,23 +230,35 @@ function FormularioMedico() {
         label={t("registro.medico.passwordLabel")}
         rules={[
           { required: true, message: t("registro.medico.errorPassword") },
-          { min: 4, message: t("registro.medico.errorPasswordMin") },
+          { min: 6, message: t("registro.medico.errorPasswordMin") },
         ]}
       >
         <Input.Password autoComplete="new-password" placeholder={t("registro.medico.placeholderPassword")} />
       </Form.Item>
-      
       <Form.Item
-        name="sedesIds"
-        label={t("registro.medico.sedesLabel")}
-        rules={[{ required: true, message: t("registro.medico.errorSedes") }]}
+        name="confirmarPassword"
+        label={t("registro.confirmarPasswordLabel")}
+        dependencies={["password"]}
+        rules={[
+          { required: true, message: t("registro.errorConfirmarPassword") },
+          ({ getFieldValue }) => ({
+            validator(_, value) {
+              if (!value || getFieldValue("password") === value) {
+                return Promise.resolve();
+              }
+              return Promise.reject(new Error(t("registro.errorPasswordNoCoincide")));
+            },
+          }),
+        ]}
       >
-        <Select
-          mode="multiple"
-          placeholder={t("registro.medico.placeholderSedes")}
-          options={sedes.map((s) => ({ value: s.id, label: s.nombre }))}
-        />
+        <Input.Password autoComplete="new-password" placeholder={t("registro.placeholderConfirmarPassword")} />
       </Form.Item>
+      {/* Sedes: el back no las acepta en el create — se asignan luego desde el perfil */}
+      {sedes.length > 0 && (
+        <Form.Item label={t("registro.medico.sedesLabel")}>
+          <Text type="secondary">{t("registro.medico.sedesInfo")}</Text>
+        </Form.Item>
+      )}
       <Button type="primary" htmlType="submit" block loading={cargando}>
         {t("registro.medico.botonCrear")}
       </Button>

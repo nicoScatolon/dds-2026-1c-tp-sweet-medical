@@ -1,6 +1,8 @@
-import { paginacionSchema, paramsIdSchema } from "../validations/commonValidations.js";
+import { paginacionSchema, paramsIdSchema, tokenSchema } from "../validations/commonValidations.js";
+import { TipoUsuario } from "../domain/Enumerados/TipoUsuario.js";
 import { ObraSocialService } from "../services/ObraSocialService.js";
 import { obraSocialDomainSchema, planBodySchema } from "../validations/obraSocialValidation.js";
+import { ForbiddenError } from "../errors/AppErrors.js";
 
 export class ObraSocialController{
     constructor({
@@ -24,8 +26,12 @@ export class ObraSocialController{
 
     createObraSocial = async (req, res, next) => {
         try {
+            const { userRol } = tokenSchema.parse(req.usuario)
+            this.validarAdmin(userRol)
+
             const datos = obraSocialDomainSchema.parse(req.body);
             const obraSocial = await this.obraSocialService.crearObraSocial(datos.nombre);
+
             return res.status(201).json({
                 status: "success",
                 data: obraSocial
@@ -64,8 +70,12 @@ export class ObraSocialController{
 
     createPlan = async (req, res, next) => {
         try {
+            const { userRol } = tokenSchema.parse(req.usuario)
+            this.validarAdmin(userRol)
+
             const datos = planBodySchema.parse(req.body);
             const resp = await this.obraSocialService.cargarNuevoPlan(datos);
+
             return res.status(201).json({
                 status: "success",
                 data: resp
@@ -99,5 +109,10 @@ export class ObraSocialController{
         } catch (error) {
             return next(error)
         }
+    }
+
+    validarAdmin(rolUsuario) {
+    if (rolUsuario != TipoUsuario.ADMIN) 
+        throw new ForbiddenError("No cuenta con los permisos necesarios para realizar dicha accion")
     }
 }

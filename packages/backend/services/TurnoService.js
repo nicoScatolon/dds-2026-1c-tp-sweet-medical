@@ -5,7 +5,7 @@ import {
     BadRequestError,
     NotFoundError,
     UnprocessableEntityError,
-    ValidationError,
+    ConflictError
 } from "../errors/AppErrors.js"
 
 import { TurnoRepository } from "../repositories/TurnoRespository.js"
@@ -16,7 +16,7 @@ import { EspecialidadRepository } from "../repositories/EspecialidadRepository.j
 
 import { UsuarioService } from "./UsuarioService.js"
 import { NotificacionService } from "./NotificacionService.js"
-
+import { NivelCobertura } from "../domain/Enumerados/NivelCobertura.js"
 import { objectIdSchema } from "../validations/commonValidations.js";
 import { SolicitudCambio } from "../domain/Turno/SolicitudCambio.js"
 
@@ -75,21 +75,25 @@ export class TurnoService {
     }
 
     async obtenerTodosCobertura({
-        pacienteId,
+        userId,
         numeroPagina = 1,
         limitePorPagina = 10,
         filtros = {},
         ordenamiento = [{ campo: 'fechaHora', direccion: 'asc' }]
     } = {}) {
 
-        const paciente = await this.pacienteRepository.findById(pacienteId);
+        const paciente = await this.pacienteRepository.findByUserId(userId);
         if (!paciente) throw new NotFoundError('Paciente no encontrado');
 
-        filtros.estado = EstadoTurno.DISPONIBLE;
+        if( filtros.filtrarPaciente ){
+            filtros.paciente = userId
+        }
+
+        filtros.estado;
 
         if (filtros.desde != null && filtros.hasta != null) {
             if (filtros.desde > filtros.hasta) {
-                throw new ValidationError('La fecha de inicio no puede ser mayor a la fecha de fin');
+                throw new BadRequestError('La fecha de inicio no puede ser mayor a la fecha de fin');
             }
         }
         const ordenaPorCosto = ordenamiento.some(o => o.campo === 'costoFinal');
@@ -99,9 +103,9 @@ export class TurnoService {
         }
 
         // Obtener el plan ANTES de llamar al repo, porque puede ser necesario para el ordenamiento
-        const plan = paciente.obraSocial.planes.find(
+        const plan = paciente.obraSocial?.planes?.find(
             p => p._id.toString() === paciente.plan.toString()
-        );
+        ) ?? null;
 
         // Cuando se ordena por costoFinal, buscamos el objeto de cobertura completo
         // (con pocentajeDescuento) para que el aggregation calcule el costo real post-cobertura
@@ -139,13 +143,13 @@ export class TurnoService {
             const especialidadesConCosto = especialidades.map(e => {
                 const cobertura = plan ? plan.obtenerCoberturaEspecialidad(e) : null;
                 const costo = e.calcularCostoSegunCobertura(cobertura);
-                return { id: e._id, nombre: e.nombre, cobertura: cobertura?.nivel ?? null, costo };
+                return { id: e._id, nombre: e.nombre, cobertura: cobertura?.nivel ?? NivelCobertura.NO_CUBIERTO, costo };
             });
 
             const practicasConCosto = practicas.map(p => {
                 const cobertura = plan ? plan.obtenerCoberturaPractica(p) : null;
                 const costo = p.calcularCostoSegunCobertura(cobertura);
-                return { id: p._id, nombre: p.nombre, cobertura: cobertura?.nivel ?? null, costo };
+                return { id: p._id, nombre: p.nombre, cobertura: cobertura?.nivel ?? NivelCobertura.NO_CUBIERTO, costo };
             });
 
             return {
@@ -189,13 +193,13 @@ export class TurnoService {
     }
 
 
-    async reservarTurno(turnoId, pacienteId, especialidadId, practicaId) {
+    async reservarTurno(turnoId, userId, especialidadId, practicaId) {
         // 1 - verificamos que el turno existe y este disponible
         const turno = await this.turnoRepository.findById(turnoId)
         this.verificarTurnoExistente(turno, EstadoTurno.DISPONIBLE, "El turno seleccionado no esta disponible")
 
         // 1.2 - verificamos que el paciente exista
-        const paciente = await this.pacienteRepository.findById(pacienteId)
+        const paciente = await this.pacienteRepository.findByUserId(userId)
         this.verificarPacienteExistente(paciente)
 
         // 1.3 - verificamos que el servicio exista
@@ -234,7 +238,7 @@ export class TurnoService {
 
         // marcamos el turno solicitado como ocupado y sobreescribimos las practicas/especialidades
         turno.actualizarEstado(EstadoTurno.RESERVADO, paciente.usuario, "El turno fue reservado")
-        turno.paciente = pacienteId
+        turno.paciente = paciente._id
         turno.costo = servicio.costo
         turno.modificado = true
         // supuestamente Mongoose admite y entiende el especialidadId como ObjectId y lo permite, para no tener que buscar y meter el objeto
@@ -245,16 +249,33 @@ export class TurnoService {
             turno.practica = [practicaId];
             turno.especialidad = [];
         }
-        await this.turnoRepository.update(turno._id, turno);
+        // CONTROL DE CONCURRENCIA: reservamos el turno de forma atómica sólo si
+        // sigue DISPONIBLE. Si otro paciente lo tomó primero, findOneAndUpdate
+        // devuelve null y abortamos con un 409 (Conflict).
+        const reservado = await this.turnoRepository.updateSiDisponible(turno._id, turno);
+        if (!reservado) {
+            throw new ConflictError("El turno ya fue reservado por otra persona");
+        }
 
-        // marcamos los siguientes como combinados y updateamos si existen 
+        // marcamos los siguientes como combinados, también de forma atómica.
+        // Si alguno ya no está disponible, revertimos todo lo reservado (all-or-nothing por turno).
         if (turnosNecesarios > 1) {
+            const combinadosReservados = [];
             for (const t of turnosSiguientes) {
                 t.actualizarEstado(EstadoTurno.COMBINADO, paciente.usuario, "El turno fue reservado, este turno se combina para el original")
-                await this.turnoRepository.update(t._id, t)
+                const combinado = await this.turnoRepository.updateSiDisponible(t._id, t)
+                if (!combinado) {
+                    // Revertimos el turno principal + los combinados ya tomados
+                    await this.turnoRepository.liberarTurnos([turno._id, ...combinadosReservados])
+                    throw new ConflictError("El turno ya no está disponible por el tiempo necesario para el servicio")
+                }
+                combinadosReservados.push(t._id)
             }
         }
 
+        turno.paciente.nombre = paciente.nombre
+        this.notificacionService.notificarCambioEstadoTurno(turno)
+            .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
         return turno;
     }
     // tecnicamente, como solo pedimos los turnos de la duracion de la especialidad, 
@@ -263,7 +284,7 @@ export class TurnoService {
     //El médico debe confirmar los turnos cuando se reservan
     async confirmarReserva(turnoId, usuarioId) {
         const turno = await this.obtenerPorId(turnoId)
-        this.verificarTurnoExistente(turno, EstadoTurno.CONFIRMADO, `El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.CONFIRMADO}`)
+        this.verificarTurnoExistente(turno, EstadoTurno.RESERVADO, `El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.RESERVADO}`)
 
         //El usuario debe ser el médico, sino dar error
         if (turno.medico.usuario._id.toString() !== usuarioId) {
@@ -275,33 +296,39 @@ export class TurnoService {
         turno.actualizarEstado(EstadoTurno.CONFIRMADO, usuario, "Turno confirmado por el medico a cargo")
 
         this.notificacionService.notificarCambioEstadoTurno(turno)
+            .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
         return await this.turnoRepository.update(turnoId, turno)
     }
 
     //El médico puede rechazar los turnos cuando se reservan
     async rechazarReserva(turnoId, usuarioId, motivoRechazo) {
         const turno = await this.obtenerPorId(turnoId)
-        this.verificarTurnoExistente(turno, EstadoTurno.CONFIRMADO, `El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.CONFIRMADO}`)
+        this.verificarTurnoExistente(turno, EstadoTurno.RESERVADO, `El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.RESERVADO}`)
 
         //El usuario debe ser el médico, sino dar error
-        if (turno.medico.usuario_id.toString() !== usuarioId) {
+        if (turno.medico.usuario._id.toString() !== usuarioId) {
             throw new BadRequestError(`El usuario con id ${usuarioId} no es el médico del turno ${turnoId}`)
         }
 
         const usuario = await this.usuarioService.obtenerPorId(turno.paciente.usuario._id)
 
+        
+
         // si se rechaza lo devolvemos a disponible
         await this.setearTurnoDisponible(turno, usuario, motivoRechazo)
-
-        this.notificacionService.notificarCambioEstadoTurno(turno)
+        
         return turno
     }
 
     async setearTurnoDisponible(turno, usuario, motivoCambio) {
         turno.actualizarEstado(EstadoTurno.DISPONIBLE, usuario, motivoCambio)
+
+        this.notificacionService.notificarCambioEstadoTurno(turno)
+            .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
+
         turno.paciente = null
         turno.costo = null
-        turno.refrescarAnteriores = true
+        turno.modificado = true
 
         const turnosCombinados = await this.turnoRepository.obtenerCombinados(turno)
 
@@ -324,16 +351,26 @@ export class TurnoService {
 
 
 
+    
+    async obtenerPorMedicoYFecha(medicoId, fechaHora) {
+        const turno = await this.turnoRepository.findByMedicoAndFechaHora(medicoId, fechaHora)
+
+        if(!turno) {
+            throw new NotFoundError(`No se encontró un turno para el médico con id ${medicoId} en la fecha ${fechaHora}`)
+        }
+        return turno
+    }
+
     // Solo se puede solicitar para días que el medico atiende los servicios
     async solicitarCambioDeFecha(turnoId, usuarioId, fechaPropuesta, motivo) {
         //Obtener turno
         const turno = await this.obtenerPorId(turnoId)
-        if (turno.estado != EstadoTurno.RESERVADO) {
-            throw new BadRequestError(`El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.RESERVADO}`)
+        if (turno.estado != EstadoTurno.CONFIRMADO) {
+            throw new BadRequestError(`El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.CONFIRMADO}`)
         }
 
         //Validacion de usuarioId, que sea el medico o paciente
-        if (!(turno.medico.usuario_id == usuarioId || turno.paciente.usuario._id == usuarioId)) {
+        if (!(turno.medico.usuario._id.toString() === usuarioId || turno.paciente.usuario._id.toString() === usuarioId)) {
             throw new BadRequestError(`El usuario con id ${usuarioId} no pertenece al turno ${turnoId}`)
         }
 
@@ -348,82 +385,77 @@ export class TurnoService {
             throw new BadRequestError(`El medico con id ${turno.medico._id} no tiene disponibilidad para ${fechaPropuesta}`)
         }
 
-        //Validar con obtenerSiguientesDisponibles
-        let duracionServicio = null
-
-        //debemos confirmar que el medico atiende esa especialidad o practica. Pero no es necesario que sea en el dia
-        if (turno.especialidad?.length) duracionServicio = turno.especialidad[0].duracionTurnoEnMins
-
-
-        if (turno.practica?.length) duracionServicio = turno.practica[0].duracionTurnoEnMins
-
-        if (!duracionServicio) throw new BadRequestError(`La duracion no debe ser nula`)
-
-        //fecha inicio(la tenemos), fecha fin() = fechainicio + servicioDuracionEnMins, medicoid
-        const milisegundosDuracion = duracionServicio * 60 * 1000
-
-        const fechaFin = new Date(fechaPropuesta.getTime() + milisegundosDuracion);
-
-        //Revisar que los turnos existan
-        //Revisar que todos los turnos esten en estado disponible
-        const listaTurnos = await this.turnoRepository.obtenerSiguientesDisponibles(fechaPropuesta, fechaFin, turno.medico._id)
-        const turnosNecesarios = duracionServicio / this.duracionTurnos
-        //confirmar que entre en el espacio
-        if (listaTurnos.length < turnosNecesarios) throw new UnprocessableEntityError('No hay turnos disponibles suficientes')
-
-        if (turno.especialidad?.length) {
-            const esp = turno.especialidad[0];
-            const especialidadPertenece = listaTurnos.every(n => 
-                n.especialidad.some(m => String(m) === String(turno.especialidad.especialidadGenerica._id))
-            );
-            if (!especialidadPertenece) throw new BadRequestError(`El medico no atiende la especialidad ${esp.nombre} en todos los turnos necesarios`)
+        if (turno.especialidad?.length>0){
+            if(dispoNueva.especialidades.some(e => e._id.toString() === turno.especialidad[0]._id.toString()) == false) {
+                throw new BadRequestError(`El medico con id ${turno.medico._id} no tiene disponibilidad para la especialidad ${turno.especialidad[0].nombre} en ${fechaPropuesta}`)
+            }
         }
-        if (turno.practica?.length) {
-            const pra = turno.practica[0];
-            const practicaPertenece = listaTurnos.every(n => 
-                n.practica.some(m => String(m) === String(turno.practica.practicaGenerica._id))
-            );
-            if (!practicaPertenece) throw new BadRequestError(`El médico no atiende la practica ${pra.nombre} en todos los turnos necesarios `)
+        
+        if (turno.practica?.length>0) {
+            if(dispoNueva.practicas.some(p => p._id.toString() === turno.practica[0]._id.toString()) == false) {
+                throw new BadRequestError(`El medico con id ${turno.medico._id} no tiene disponibilidad para la practica ${turno.practica[0].nombre} en ${fechaPropuesta}`)
+            }
         }
+
+        //busco si existe un turno para esa fecha
+        // si no existe o no esta disponible tiro error 
+        const turnoSolicitado = await this.obtenerPorMedicoYFecha(turno.medico._id, fechaPropuesta)
+        
+        if(turnoSolicitado.estado != EstadoTurno.DISPONIBLE) {
+            throw new BadRequestError(`El turno para el medico con id ${turno.medico._id} en la fecha ${fechaPropuesta} no esta disponible`)
+        }
+
+        const turnoNuevo = await this.reservarTurno(turnoSolicitado._id, turno.paciente._id, turno.especialidad?.[0]?._id, turno.practica?.[0]?._id)
 
         const usuario = await this.usuarioService.obtenerPorId(usuarioId)
 
         //modificar solicitudCambio en el turno
         const solicitudCambio = new SolicitudCambio({
             usuario: usuario,
-            turnoNuevo: turno,
+            turnoNuevo: turnoNuevo._id,
             motivo: motivo
         })
-
         turno.asignarSolicitud(solicitudCambio)
 
-        //Poner el turno en estado por confirmación
-        turno.actualizarEstado(EstadoTurno.RESERVADO, usuario, "El turno esta pendiente de confirmacion")
         //Generar una notificación al opuesto
-        this.notificacionService.notificarCambioEstadoTurno(turno)
+        this.notificacionService.notificarCambioEstadoTurno(turnoNuevo, true)
+            .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
         return await this.turnoRepository.update(turnoId, turno)
     }
 
+    // paciente -> RESERVADO - CONFIRMADO - RECHAZADO -                 Solicitudes de Cambio
+    // medico   -> RESERVADO - CONFIRMADO - RECHAZADO - REALIZADOS -    Solicitudes de Cambio
+
+    // SE ACEPTA EL TURNO CONFIRMADO CON LA SOLICITUD
     async aceptarCambioDeFecha(turnoId, usuarioId) {
         const turno = await this.obtenerPorId(turnoId)
-        if (turno.estado != EstadoTurno.CONFIRMADO) {
-            throw new BadRequestError(`El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.CONFIRMADO}`)
+        if (turno.estado != EstadoTurno.RESERVADO) {
+            throw new BadRequestError(`El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.RESERVADO}`)
         }
 
         //Validacion de usuarioId, que sea el medico o paciente
-        if (!(turno.medico.usuario_id == usuarioId || turno.paciente.usuario._id == usuarioId)) {
+        if (!(turno.medico.usuario._id.toString() === usuarioId || turno.paciente.usuario._id.toString() === usuarioId)) {
             throw new BadRequestError(`El usuario con id ${usuarioId} no pertenece al turno ${turnoId}`)
         }
+
+        // el usuario que acepto el cambio
+        const usuario = (usuarioId == turno.medico.usuario._id.toString()? turno.medico.usuario : turno.paciente.usuario)
 
         //Revisar que no exista una solicitud de cambio de fecha existente para ese turno.
         if (turno.solicitudCambio == null) {
             throw new BadRequestError(`El turno ${turnoId} no tiene una solicitud de cambio pendiente`)
         }
 
-        const turnoNuevo = await this.reservarTurno(turnoId, turno.paciente._id, turno.especialidad?.[0]?._id, turno.practica?.[0]?._id)
+        const turnoNuevo = await this.turnoRepository.findById(turno.solicitudCambio.turnoNuevo)
 
-        await this.cancelar(turnoId, usuarioId, turno.solicitudCambio.motivo)
+        turnoNuevo.actualizarEstado(EstadoTurno.CONFIRMADO, usuario, "Turno confirmado por el usuario")
+        await this.turnoRepository.update(turnoNuevo._id, turnoNuevo);
+        
+            // aca cancelas el turno VIEJO
+        const turnoEliminado = await this.cancelar(turnoId, usuarioId, turno.solicitudCambio.motivo)
 
+        this.notificacionService.notificarCambioEstadoTurno(turnoEliminado, true)
+            .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
         return turnoNuevo
     }
 
@@ -435,7 +467,7 @@ export class TurnoService {
         }
 
         //Validacion de usuarioId, que sea el medico o paciente
-        if (!(turno.medico.usuario_id == usuarioId || turno.paciente.usuario._id == usuarioId)) {
+        if (!(turno.medico.usuario._id.toString() === usuarioId || turno.paciente.usuario._id.toString() === usuarioId)) {
             throw new BadRequestError(`El usuario con id ${usuarioId} no pertenece al turno ${turnoId}`)
         }
 
@@ -444,29 +476,37 @@ export class TurnoService {
             throw new BadRequestError(`El turno ${turnoId} no tiene una solicitud de cambio pendiente`)
         }
 
+        const turnoEliminado = await this.cancelar(turno.solicitudCambio.turnoNuevo, usuarioId, turno.solicitudCambio.motivo)
+
         //Poner en null el solicitud cambio
         turno.eliminarSolicitud()
 
         //Si se rechaza -> Se queda con la fecha actual
         const usuario = await this.usuarioService.obtenerPorId(usuarioId)
 
-        //Poner el turno en estado por confirmación
-        turno.actualizarEstado(EstadoTurno.RESERVADO, usuario, "Se rechazó la modificación de fecha, quedará la fecha actual.")
-
         //Generar una notificación al opuesto
-        this.notificacionService.notificarCambioEstadoTurno(turno)
+        this.notificacionService.notificarCambioEstadoTurno(turno, true)
+            .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
         return await this.turnoRepository.update(turnoId, turno)
     }
 
 
     async cancelar(turnoId, usuarioId, motivo) {
         const horasMinimasParaCancelar = parseInt(process.env.HORAS_MINIMAS_CANCELAR)
+        let notificar
+        notificar = true
 
         const turno = await this.obtenerPorId(turnoId)
-        this.verificarTurnoExistente(turno, EstadoTurno.CONFIRMADO, `El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.CONFIRMADO}`)
 
         if (!turno.sePuedeCancelar(new Date(), horasMinimasParaCancelar)) {
             throw new UnprocessableEntityError(`El turno debe cancelarse con al menos ${horasMinimasParaCancelar} hora/s de anticipación`)
+        }
+
+        if(turno.estado == EstadoTurno.RESERVADO && usuarioId.toString() == this.getIdDocument(turno.paciente)) {
+            //se puede cancelar de una sin drama
+            notificar = false
+        } else {
+            this.verificarTurnoExistente(turno, EstadoTurno.CONFIRMADO,`El turno id ${turnoId} esta en estado ${turno.estado}, deberia ser ${EstadoTurno.CONFIRMADO}`)
         }
 
         const usuario = await this.usuarioService.obtenerPorId(usuarioId)
@@ -505,7 +545,7 @@ export class TurnoService {
 
                 // guardar el turno nuevo y updateamos los combinados
                 await this.turnoRepository.save(respuesta.turno);
-                if (respuesta.turnosCombinados.length >= 1) {
+                if (respuesta.turnosCombinados && respuesta.turnosCombinados.length >= 1) {
                     for (const t of respuesta.turnosCombinados) {
                         await this.turnoRepository.update(t._id, t)
                     }
@@ -514,8 +554,11 @@ export class TurnoService {
         }
 
         turno.actualizarEstado(EstadoTurno.CANCELADO, usuario, motivo)
-        this.notificacionService.notificarCambioEstadoTurno(turno) // no hacemos await para que se gestione aparte
-
+        if (notificar) {
+            this.notificacionService.notificarCambioEstadoTurno(turno) // no hacemos await para que se gestione aparte
+                .catch(err => console.error('[Notificación] Error al notificar cambio de estado:', err))
+        }
+        
         return await this.turnoRepository.update(turno._id, turno)
     }
 
@@ -650,12 +693,13 @@ export class TurnoService {
     }
 
 
-    async realizar(turnoId, medicoId) {
-
+    async realizar(turnoId, userId) {
         const turno = await this.turnoRepository.findById(turnoId)
         if (!turno) throw new NotFoundError('Turno no encontrado')
-        if (turno.medico._id !== medicoId) {
-            throw new UnprocessableEntityError(`El turno no le pertenece al medico id: ${medicoId}`)
+
+        const medico = await this.medicoRepository.findByUserId(userId)
+        if (!medico || turno.medico._id.toString() !== medico._id.toString()) {
+            throw new UnprocessableEntityError(`El turno no le pertenece al medico id: ${medico._id}`)
         }
         if (turno.estado == EstadoTurno.RESERVADO) {
             turno.actualizarEstado(EstadoTurno.REALIZADO, turno.medico.usuario, "Turno realizado con exito");
@@ -664,8 +708,9 @@ export class TurnoService {
         throw new UnprocessableEntityError(`No se puede marcar como '${EstadoTurno.REALIZADO}' un turno que no esta ${EstadoTurno.RESERVADO}`)
     }
 
-    async consultarAgenda(medicoId, especialidadId, practicaId) {
-        // sacamos las validaciones porque si devuelve vacio ya fue.
+    async consultarAgenda(userId, especialidadId, practicaId) {
+        const medico = await this.medicoRepository.findByUserId(userId)
+        if (!medico) throw new NotFoundError('Médico no encontrado')
         const filtros = {
             estado: EstadoTurno.DISPONIBLE
         };
@@ -673,7 +718,7 @@ export class TurnoService {
         if (practicaId) filtros.practicaId = practicaId;
 
         return await this.obtenerTodos({
-            medicoId: medicoId,
+            medicoId: medico._id,
             numeroPagina: 1,
             limitePorPagina: 100,
             filtros: filtros
@@ -684,17 +729,21 @@ export class TurnoService {
 
     async refrescarTurnosBatch() {
         //console.log("Iniciamos Proceso Refresco Turnos Batch");
-        const turnosModificados = await this.turnoRepository.findAllDispoPopulado({ refrescarAnteriores: true })
-        if (turnosModificados == null || turnosModificados.length == 0) {
+        const turnosModificados = await this.turnoRepository.findAllDispoPopulado({ modificado: true })
+        if (turnosModificados == undefined ||turnosModificados == null || turnosModificados.length == 0 ) {
             console.log('[REFRESH] No se encontraron turnos modificados para refrescar')
             return
         }
         // si se reservo un turno, lo marcamos con un boolean y despues lo agarramos acá.
         for (const t of turnosModificados) {
             const duracionMaxima = Math.max(
-                ...(t.disponibilidad.especialidades.map(e => e.duracionTurnoEnMins)),
-                ...(t.disponibilidad.practicas.map(p => p.duracionTurnoEnMins))
+                0, // Evita que retorne -Infinity si no hay especialidades ni practicas
+                ...(t.disponibilidad?.especialidades?.map(e => e.duracionTurnoEnMins) || []),
+                ...(t.disponibilidad?.practicas?.map(p => p.duracionTurnoEnMins) || [])
             )
+            if (!duracionMaxima || duracionMaxima <= 0) {
+                continue
+            }
 
             if (t.estado == EstadoTurno.RESERVADO) {
                 await this.refrescarTurnosAnteriores(t, this.duracionTurnos, duracionMaxima)
@@ -751,8 +800,9 @@ export class TurnoService {
             turnosAModificar.push(ta)
         }
 
-        t.refrescarAnteriores = false
-        await this.turnoRepository.updateAll(t, ...turnosAModificar)
+        t.modificado = false
+        await this.turnoRepository.updateAll([t, ...turnosAModificar])
+        //await this.turnoRepository.updateAll(t, ...turnosAModificar)
     }
 
     async modificarTurnosPorDisponibilidadModificada(disponibilidad, session = null) {
@@ -963,12 +1013,14 @@ export class TurnoService {
             fechaInicio.setUTCDate(fechaInicio.getUTCDate() + diasAntelacionTurno)
             fechaInicio.setUTCHours(0, 0, 0, 0)
         }
+        //console.log(fechaInicio)
 
         let fechaFin = fechaFinSolicitada
         if (fechaFin == null) {
             fechaFin = new Date(fechaInicio.getTime() + 6 * 24 * 60 * 60 * 1000) //sumo 6 dias en milisegundos
             fechaFin.setUTCHours(23, 59, 59, 999)
         }
+        //console.log(fechaFin)
 
         // obtenemos medicos
         let medicos = null
@@ -1000,4 +1052,16 @@ export class TurnoService {
         console.log("[Batch] Se generaron exitosamente " + turnosAGuardar.length + " turnos");
     }
 
+
+    async cronEliminacionTurnos(){
+        try {
+            const fechaLimite = new Date()
+            // fechaLimite.setDate(fechaLimite.getDate() + 1);
+            fechaLimite.setHours(fechaLimite.getHours() + 24)
+            console.log(`[CRON ELIMINACION] fecha limite considerada: ${fechaLimite.toISOString()}`);
+            await this.turnoRepository.deleteAllDisponiblesBefore(fechaLimite)
+        } catch (error) {
+            console.error("Error en el cron de eliminación de turnos:", error);
+        }
+    }
 }

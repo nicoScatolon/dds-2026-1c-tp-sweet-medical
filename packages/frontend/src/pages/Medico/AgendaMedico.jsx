@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   App as AntApp,
   Button,
@@ -13,6 +13,7 @@ import {
   Typography,
 } from "antd";
 import { useTranslation } from "react-i18next";
+import { useAuth } from "../../context/AuthContext";
 import {
   getTurnos,
   confirmarTurno,
@@ -21,17 +22,14 @@ import {
   marcarRealizado,
   getPacientes,
   getSedes,
-  getEspecialidades,
-  EstadoTurno,
-  nombreEstado,
-} from "../../mocks";
+  getServicios,
+} from "../../api/api";
+import { EstadoTurno, nombreEstado } from "../../utils/turnos";
+import { extraerMensajeError } from "../../api/errorUtils";
 import Navbar from "../../components/Navbar";
 import Footer from "../../components/Footer";
 
 const { Title, Text } = Typography;
-
-// Sin login, simulamos que la médica activa es Rebecca Rose (id 5).
-const MEDICO_ACTIVO = { medicoId: 5, usuarioId: 105 };
 
 const COLOR_ESTADO = {
   [EstadoTurno.DISPONIBLE]: "default",
@@ -42,11 +40,29 @@ const COLOR_ESTADO = {
 };
 
 const getFiltros = (t) => [
-  { label: t("agenda.filtros.proximos"), value: "proximos" },
   { label: t("agenda.filtros.porConfirmar"), value: "porConfirmar" },
+  { label: t("agenda.filtros.proximos"), value: "proximos" },
   { label: t("agenda.filtros.historico"), value: "historico" },
   { label: t("agenda.filtros.todos"), value: "todos" },
 ];
+
+
+const PAGE_SIZE = 10;
+
+const ESTADOS_NO_CANCELADO = [
+  EstadoTurno.DISPONIBLE,
+  EstadoTurno.RESERVADO,
+  EstadoTurno.CONFIRMADO,
+  EstadoTurno.REALIZADO,
+].join(",");
+
+const getParamsPorFiltro = (filtro) => {
+  const ahora = new Date().toISOString();
+  if (filtro === "proximos") return { desde: ahora, estado: EstadoTurno.CONFIRMADO };
+  if (filtro === "porConfirmar") return { desde: ahora, estado: EstadoTurno.RESERVADO };
+  if (filtro === "historico") return { estado: [EstadoTurno.REALIZADO, EstadoTurno.CANCELADO].join(",") };
+  return {};
+};
 
 const fmt = (iso) =>
   new Date(iso).toLocaleString("es-AR", {
@@ -65,74 +81,159 @@ export default function AgendaMedico() {
 
 function AgendaMedicoInner() {
   const { t } = useTranslation();
+  const { user } = useAuth();
+  const medicoId = user?.userId;
+  const usuarioId = user?.userId;
+
   const { message, modal } = AntApp.useApp();
   const [turnos, setTurnos] = useState([]);
   const [pacientesById, setPacientesById] = useState(new Map());
   const [sedesById, setSedesById] = useState(new Map());
   const [espById, setEspById] = useState(new Map());
+  const [practicasById, setPracticasById] = useState(new Map());
   const [cargando, setCargando] = useState(true);
-  const [filtro, setFiltro] = useState("proximos");
+  const [filtro, setFiltro] = useState("porConfirmar");
+  const [paginaActual, setPaginaActual] = useState(1);
+  const [totalTurnos, setTotalTurnos] = useState(0);
+  const [ordenDireccion, setOrdenDireccion] = useState("asc");
   const filtros = getFiltros(t);
   const estadoLabel = (e) => t(`estados.${nombreEstado(e).toLowerCase()}`, { defaultValue: nombreEstado(e) });
 
-  const recargar = () => {
-    setCargando(true);
-    Promise.all([
-      getTurnos({ medicoId: MEDICO_ACTIVO.medicoId }),
-      getPacientes(),
-      getSedes(),
-      getEspecialidades(),
-    ]).then(([turnosData, pacientes, sedes, esps]) => {
-      setPacientesById(new Map(pacientes.map((p) => [p.id, p])));
-      setSedesById(new Map(sedes.map((s) => [s.id, s])));
-      setEspById(new Map(esps.map((e) => [e.id, e])));
-      setTurnos(turnosData);
-      setCargando(false);
-    });
+  const onFiltroChange = (value) => {
+    setFiltro(value);
+    setPaginaActual(1);
   };
 
-  useEffect(recargar, []);
+  const onTableChange = (paginationInfo, _filters, sorterInfo) => {
+    const nuevaDireccion = sorterInfo?.order === "descend" ? "desc" : "asc";
+    if (nuevaDireccion !== ordenDireccion) {
+      setOrdenDireccion(nuevaDireccion);
+      setPaginaActual(1);
+    } else {
+      setPaginaActual(paginationInfo.current);
+    }
+  };
+
+  const recargar = useCallback(() => {
+    if (!medicoId) {
+      setCargando(false);
+      return;
+    }
+    setCargando(true);
+    Promise.all([
+      getTurnos({
+        medicoId,
+        page: paginaActual,
+        limit: PAGE_SIZE,
+        ordenarPor: "fechaHora",
+        ordenDireccion,
+        ...getParamsPorFiltro(filtro),
+      }),
+      getPacientes(),
+      getSedes(),
+      getServicios({ medicoId }),
+    ]).then(([turnosData, pacientesRes, sedesRes, serviciosRes]) => {
+      const pacientes = pacientesRes?.data || pacientesRes || [];
+      const sedes = sedesRes?.data || sedesRes || [];
+      const esps = serviciosRes?.data?.especialidades || [];
+      const practicas = serviciosRes?.data?.practicas || [];
+      const turnosLista = turnosData?.data || turnosData || [];
+      const total = turnosData?.paginacion?.totalTurnos ?? 0;
+
+      setPacientesById(new Map(pacientes.map((p) => [p._id || p.id, p])));
+      setSedesById(new Map(sedes.map((s) => [s._id || s.id, s])));
+      setEspById(new Map(esps.map((e) => [e._id || e.id, e])));
+      setPracticasById(new Map(practicas.map((p) => [p._id || p.id, p])));
+
+      setTotalTurnos(total);
+
+      // si al recargar (por una accion) la pagina actual quedo vacia, volvemos a la anterior
+      if (Array.isArray(turnosLista) && turnosLista.length === 0 && paginaActual > 1) {
+        setPaginaActual((p) => p - 1);
+        return;
+      }
+
+      setTurnos(Array.isArray(turnosLista) ? turnosLista : []);
+      setCargando(false);
+    }).catch((err) => {
+      message.error(extraerMensajeError(err, "Error al cargar la agenda"));
+      setCargando(false);
+    });
+  }, [medicoId, filtro, paginaActual, ordenDireccion, message]);
+
+  useEffect(() => {
+    recargar();
+  }, [recargar]);
 
   const hidratados = useMemo(
     () =>
-      turnos.map((turno) => ({
-        ...turno,
-        key: turno.id,
-        pacienteNombre: turno.pacienteId ? pacientesById.get(turno.pacienteId)?.nombre ?? "—" : t("agenda.disponible"),
-        sedeNombre: sedesById.get(turno.sedeId)?.nombre ?? "—",
-        especialidadNombre: espById.get(turno.especialidadId)?.nombre ?? "—",
-      })),
-    [turnos, pacientesById, sedesById, espById],
+      turnos.map((turno) => {
+        const pacId = turno.paciente?._id || turno.paciente;
+        const sdId = turno.sede?._id || turno.sede;
+
+        const especialidadesArray = Array.isArray(turno.especialidad)
+          ? turno.especialidad
+          : (turno.especialidad ? [turno.especialidad] : []);
+
+        const practicasArray = Array.isArray(turno.practica)
+          ? turno.practica
+          : (turno.practica ? [turno.practica] : []);
+
+        const espNombres = especialidadesArray
+          .map((e) => {
+            const id = e?._id || e;
+            return espById.get(id)?.nombre;
+          })
+          .filter(Boolean);
+
+        const pracNombres = practicasArray
+          .map((p) => {
+            const id = p?._id || p;
+            return practicasById.get(id)?.nombre;
+          })
+          .filter(Boolean);
+
+        const servicioTokens = [...espNombres, ...pracNombres];
+
+        return {
+          ...turno,
+          key: turno._id || turno.id,
+          pacienteNombre: pacId ? (pacientesById.get(pacId)?.nombre ?? "—") : "",
+          sedeNombre: sedesById.get(sdId)?.nombre ?? "—",
+          servicioNombre: servicioTokens.length > 0 ? servicioTokens.join(" / ") : "—",
+        };
+      }),
+    [turnos, pacientesById, sedesById, espById, practicasById],
   );
 
-  const visibles = useMemo(() => {
-    let lista = hidratados;
-    if (filtro === "proximos") {
-      lista = lista.filter((t) => esFuturo(t.fechaHora) && t.estado !== EstadoTurno.CANCELADO);
-    } else if (filtro === "porConfirmar") {
-      lista = lista.filter((t) => t.estado === EstadoTurno.RESERVADO && esFuturo(t.fechaHora));
-    } else if (filtro === "historico") {
-      lista = lista.filter((t) => !esFuturo(t.fechaHora) || t.estado === EstadoTurno.REALIZADO);
-    }
-    return lista.sort((a, b) => a.fechaHora.localeCompare(b.fechaHora));
-  }, [hidratados, filtro]);
-
   const onConfirmar = async (turno) => {
-    await confirmarTurno(turno.id, { usuarioId: MEDICO_ACTIVO.usuarioId });
-    message.success(t("agenda.confirmadoOk"));
-    recargar();
+    try {
+      await confirmarTurno(turno._id || turno.id, { usuarioId });
+      message.success(t("agenda.confirmadoOk"));
+      recargar();
+    } catch (err) {
+      message.error(extraerMensajeError(err, "Error al confirmar el turno"));
+    }
   };
-  
+
   const onRechazar = async (turno) => {
-    await rechazarTurno(turno.id, { usuarioId: MEDICO_ACTIVO.usuarioId });
-    message.success(t("agenda.rechazadoOk"));
-    recargar();
+    try {
+      await rechazarTurno(turno._id || turno.id, { usuarioId });
+      message.success(t("agenda.rechazadoOk"));
+      recargar();
+    } catch (err) {
+      message.error(extraerMensajeError(err, "Error al rechazar el turno"));
+    }
   };
 
   const onRealizado = async (turno) => {
-    await marcarRealizado(turno.id, { usuarioId: MEDICO_ACTIVO.usuarioId });
-    message.success(t("agenda.realizadoOk"));
-    recargar();
+    try {
+      await marcarRealizado(turno._id || turno.id, { usuarioId });
+      message.success(t("agenda.realizadoOk"));
+      recargar();
+    } catch (err) {
+      message.error(extraerMensajeError(err, "Error al marcar el turno como realizado"));
+    }
   };
 
   const onCancelar = (turno) => {
@@ -157,17 +258,28 @@ function AgendaMedicoInner() {
           message.error(t("agenda.cancelarErrorMotivo"));
           throw new Error("falta motivo");
         }
-        await cancelarTurno(turno.id, { usuarioId: MEDICO_ACTIVO.usuarioId, motivo: motivo.trim() });
-        message.success(t("agenda.canceladoOk"));
-        recargar();
+        try {
+          await cancelarTurno(turno._id || turno.id, { usuarioId, motivo: motivo.trim() });
+          message.success(t("agenda.canceladoOk"));
+          recargar();
+        } catch (err) {
+          message.error(extraerMensajeError(err, "Error al cancelar el turno"));
+        }
       },
     });
   };
 
   const columns = [
-    { title: t("agenda.column.fecha"), dataIndex: "fechaHora", render: fmt, sorter: (a, b) => a.fechaHora.localeCompare(b.fechaHora) },
+    {
+      title: t("agenda.column.fecha"),
+      dataIndex: "fechaHora",
+      render: fmt,
+      sorter: true,
+      sortDirections: ["ascend", "descend", "ascend"],
+      defaultSortOrder: "ascend",
+    },
     { title: t("agenda.column.paciente"), dataIndex: "pacienteNombre" },
-    { title: t("agenda.column.especialidad"), dataIndex: "especialidadNombre" },
+    { title: "Servicio", dataIndex: "servicioNombre" },
     { title: t("agenda.column.sede"), dataIndex: "sedeNombre" },
     {
       title: t("agenda.column.estado"),
@@ -203,17 +315,26 @@ function AgendaMedicoInner() {
         <Text type="secondary">{t("agenda.subtitulo")}</Text>
 
         <Card style={{ marginTop: 16 }} bodyStyle={{ padding: 16 }}>
-          <Segmented options={filtros} value={filtro} onChange={setFiltro} />
+          <Segmented options={filtros} value={filtro} onChange={onFiltroChange} />
         </Card>
 
         <Card style={{ marginTop: 16 }} bodyStyle={{ padding: 0 }}>
           <Table
             loading={cargando}
             columns={columns}
-            dataSource={visibles}
+            dataSource={hidratados}
             scroll={{ x: 720 }}
             locale={{ emptyText: <Empty description={t("agenda.sinTurnos")} /> }}
-            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+            onChange={onTableChange}
+            pagination={{
+              current: paginaActual,
+              pageSize: PAGE_SIZE,
+              total: totalTurnos,
+              onChange: setPaginaActual,
+              hideOnSinglePage: true,
+              showSizeChanger: false,
+              position: ["bottomCenter"],
+            }}
           />
         </Card>
       </Layout.Content>

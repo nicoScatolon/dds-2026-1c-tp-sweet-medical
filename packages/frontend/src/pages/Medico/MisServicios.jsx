@@ -15,23 +15,16 @@ import {
   Tabs,
 } from "antd";
 import { DeleteOutlined, EditOutlined, LoadingOutlined, PlusOutlined } from "@ant-design/icons";
+import { useTranslation } from "react-i18next";
 import Navbar from "../../components/Navbar";
 import Footer from "../../components/Footer";
-import {
-  getEspecialidadesGenericas,
-  getEspecialidadesDeMedico,
-  agregarEspecialidad,
-  editarEspecialidad,
-  eliminarEspecialidad,
-  getPracticasDeMedico,
-  agregarPractica,
-  editarPractica,
-  eliminarPractica,
-} from "../../mocks";
+import { useAuth } from "../../context/AuthContext";
+import { getEspecialidadesGenericas, getPracticasGenericas, getServicios, crearEspecialidad, crearPractica, editarServicio, eliminarServicio } from "../../api/api";
+import { extraerMensajeError } from "../../api/errorUtils";
 
 const { Title, Text } = Typography;
 
-const MEDICO_ID = 1; //todo: sacar cuando se integre con el login real
+
 
 const precio = (n) => `$${Number(n).toLocaleString("es-AR")}`; //casteo el precio que llega como string y le doy el formato de moneda de argentina ej: 1500 => $1.500
 
@@ -44,11 +37,15 @@ export default function MisEspecialidades() {
 }
 
 function MisServiciosInner() {
+  const { t } = useTranslation();
   const { message, modal } = AntApp.useApp();
+  const { user } = useAuth();
+  const medicoId = user?.userId;
 
   const [especialidades, setEspecialidades] = useState([]);
   const [practicas, setPracticas] = useState([]);
-  const [genericas, setGenericas] = useState([]);
+  const [especialidadesGenericas, setEspecialidadesGenericas] = useState([]);
+  const [practicasGenericas, setPracticasGenericas] = useState([]);
   const [cargando, setCargando] = useState(true);
   const [genericasCargando, setGenericasCargando] = useState(true);
   const [guardando, setGuardando] = useState(false);
@@ -60,21 +57,49 @@ function MisServiciosInner() {
   const [formEsp] = Form.useForm();
   const [formPrac] = Form.useForm();
 
+  const handleDuracionStep = (form, value, info) => {
+    // info.type es 'up' o 'down'. El valor recibido ya tiene sumado/restado el step (15)
+    const oldValue = info.type === 'up' ? value - 15 : value + 15;
+    let snapped;
+    if (info.type === 'up') {
+      snapped = Math.floor(oldValue / 15) * 15 + 15;
+    } else {
+      snapped = Math.ceil(oldValue / 15) * 15 - 15;
+    }
+    if (snapped < 15) snapped = 15;
+    if (snapped > 240) snapped = 240;
+
+    setTimeout(() => {
+      form.setFieldsValue({ duracionTurnoEnMins: snapped });
+      form.validateFields(['duracionTurnoEnMins']);
+    }, 0);
+  };
+
   const recargar = () => {
     setCargando(true);
-    Promise.all([
-      getEspecialidadesDeMedico(MEDICO_ID),
-      getPracticasDeMedico(MEDICO_ID),
-    ]).then(([esp, prac]) => {
-      setEspecialidades(esp);
-      setPracticas(prac);
-      setCargando(false);
-    });
+    getServicios({ medicoId })
+      .then((res) => {
+        const esp = Array.isArray(res?.data?.especialidades) ? res.data.especialidades : [];
+        const prac = Array.isArray(res?.data?.practicas) ? res.data.practicas : [];
+        setEspecialidades(esp);
+        setPracticas(prac);
+      })
+      .catch((err) => {
+        console.error("Error al cargar los servicios del médico", err);
+      })
+      .finally(() => setCargando(false));
   };
 
   useEffect(() => {
-    getEspecialidadesGenericas().then((g) => {
-      setGenericas(g);
+    Promise.all([
+      getEspecialidadesGenericas(),
+      getPracticasGenericas()
+    ]).then(([especialidadesResponse, practicasResponse]) => {
+      const listaEspecialidades = Array.isArray(especialidadesResponse?.data) ? especialidadesResponse.data : [];
+      const listaPracticas = Array.isArray(practicasResponse?.data) ? practicasResponse.data : [];
+
+      setEspecialidadesGenericas(listaEspecialidades);
+      setPracticasGenericas(listaPracticas);
       setGenericasCargando(false);
     });
     recargar();
@@ -88,7 +113,7 @@ function MisServiciosInner() {
       formEsp.setFieldsValue({
         especialidadGenericaId: item.especialidadGenericaId,
         duracionTurnoEnMins: item.duracionTurnoEnMins,
-        costoConsulta: item.costoConsulta,
+        costo: item.costo,
       });
     } else {
       formEsp.resetFields();
@@ -105,15 +130,18 @@ function MisServiciosInner() {
     setGuardando(true);
     try {
       if (especialidadEnModal) {
-        await editarEspecialidad(especialidadEnModal.id, values);
-        message.success("Especialidad actualizada");
+        const id = especialidadEnModal._id || especialidadEnModal.id;
+        await editarServicio({ medicoId, especialidadId: id, duracionTurnoEnMins: values.duracionTurnoEnMins, costo: values.costo });
+        message.success(t("misServicios.especialidadActualizada"));
       } else {
-        await agregarEspecialidad(MEDICO_ID, values);
-        message.success("Especialidad agregada");
+        await crearEspecialidad({ medicoId, especialidadGenericaId: values.especialidadGenericaId, duracionTurnoEnMins: values.duracionTurnoEnMins, costo: values.costoConsulta ?? values.costo });
+        message.success(t("misServicios.especialidadAgregada"));
       }
       setEspecialidadEnModal(false);
       formEsp.resetFields();
       recargar();
+    } catch (err) {
+      message.error(extraerMensajeError(err, "Error al guardar la especialidad"));
     } finally {
       setGuardando(false);
     }
@@ -127,9 +155,13 @@ function MisServiciosInner() {
       okButtonProps: { danger: true },
       cancelText: "Cancelar",
       onOk: async () => {
-        await eliminarEspecialidad(MEDICO_ID, item.id);
-        message.success("Especialidad eliminada");
-        recargar();
+        try {
+          await eliminarServicio({ medicoId, especialidadId: item._id || item.id });
+          message.success(t("misServicios.especialidadEliminada"));
+          recargar();
+        } catch (err) {
+          message.error(extraerMensajeError(err, "Error al eliminar la especialidad"));
+        }
       },
     });
   };
@@ -138,7 +170,7 @@ function MisServiciosInner() {
     setPracticaEnModal(item);
     if (item) {
       formPrac.setFieldsValue({
-        nombre: item.nombre,
+        practicaGenericaId: item.practicaGenericaId,
         duracionTurnoEnMins: item.duracionTurnoEnMins,
         costo: item.costo,
       });
@@ -157,15 +189,18 @@ function MisServiciosInner() {
     setGuardando(true);
     try {
       if (practicaEnModal) {
-        await editarPractica(practicaEnModal.id, values);
-        message.success("Práctica actualizada");
+        const id = practicaEnModal._id || practicaEnModal.id;
+        await editarServicio({ medicoId, practicaId: id, duracionTurnoEnMins: values.duracionTurnoEnMins, costo: values.costo });
+        message.success(t("misServicios.practicaActualizada"));
       } else {
-        await agregarPractica(MEDICO_ID, values);
-        message.success("Práctica agregada");
+        await crearPractica({ medicoId, practicaGenericaId: values.practicaGenericaId, duracionTurnoEnMins: values.duracionTurnoEnMins, costo: values.costo });
+        message.success(t("misServicios.practicaAgregada"));
       }
       setPracticaEnModal(false);
       formPrac.resetFields();
       recargar();
+    } catch (err) {
+      message.error(extraerMensajeError(err, "Error al guardar la práctica"));
     } finally {
       setGuardando(false);
     }
@@ -179,9 +214,13 @@ function MisServiciosInner() {
       okButtonProps: { danger: true },
       cancelText: "Cancelar",
       onOk: async () => {
-        await eliminarPractica(MEDICO_ID, item.id);
-        message.success("Práctica eliminada");
-        recargar();
+        try {
+          await eliminarServicio({ medicoId, practicaId: item._id || item.id });
+          message.success(t("misServicios.practicaEliminada"));
+          recargar();
+        } catch (err) {
+          message.error(extraerMensajeError(err, "Error al eliminar la práctica"));
+        }
       },
     });
   };
@@ -204,7 +243,7 @@ function MisServiciosInner() {
   const columnasEspecialidades = [
     { title: "Especialidad", dataIndex: "nombre" },
     { title: "Duración del turno", dataIndex: "duracionTurnoEnMins", render: (v) => `${v} min` },
-    { title: "Costo de consulta", dataIndex: "costoConsulta", render: precio },
+    { title: "Costo", dataIndex: "costo", render: precio },
     accionesColumna(abrirEspecialidad, eliminarEsp),
   ];
 
@@ -264,7 +303,7 @@ function MisServiciosInner() {
     <Layout style={{ background: "#fafafa", minHeight: "100vh" }}>
       <Navbar />
       <Layout.Content style={{ maxWidth: 980, margin: "0 auto", padding: "clamp(20px, 4vw, 32px) clamp(12px, 4vw, 24px)", width: "100%" }}>
-        <Title level={2} style={{ marginBottom: 4 }}>Mis especialidades y prácticas</Title>
+        <Title level={2} style={{ marginBottom: 4 }}>Mis Servicios</Title>
         <Text type="secondary">Gestioná las especialidades que atendés y las prácticas que realizás.</Text>
 
         <Tabs
@@ -288,29 +327,46 @@ function MisServiciosInner() {
           maskClosable={!guardando}
         >
           <Form form={formEsp} layout="vertical">
-            <Form.Item
-              name="especialidadGenericaId"
-              label="Especialidad"
-              rules={[{ required: true, message: "Elegí una especialidad" }]}
-            >
-              <Select
-                showSearch
-                optionFilterProp="label"
-                placeholder="Elegí una especialidad"
-                loading={genericasCargando}
-                options={genericas.map((g) => ({ value: g.id, label: g.nombre }))}
-              />
-            </Form.Item>
+            {!especialidadEnModal && (
+              <Form.Item
+                name="especialidadGenericaId"
+                label="Especialidad"
+                rules={[{ required: true, message: "Elegí una especialidad" }]}
+              >
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder="Elegí una especialidad"
+                  loading={genericasCargando}
+                  options={especialidadesGenericas.map((g) => ({ value: g._id || g.id, label: g.nombre }))}
+                />
+              </Form.Item>
+            )}
             <Form.Item
               name="duracionTurnoEnMins"
               label="Duración del turno (minutos)"
-              rules={[{ required: true, message: "Ingresá la duración" }]}
+              rules={[
+                { required: true, message: "Ingresá la duración" },
+                { validator: (_, value) => {
+                    if (value && value % 15 !== 0) {
+                      return Promise.reject(new Error("La duración debe ser múltiplo de 15"));
+                    }
+                    return Promise.resolve();
+                  }
+                }
+              ]}
             >
-              <InputNumber min={5} max={240} step={5} style={{ width: "100%" }} />
+              <InputNumber 
+                min={15} 
+                max={240} 
+                step={15} 
+                style={{ width: "100%" }} 
+                onStep={(val, info) => handleDuracionStep(formEsp, val, info)}
+              />
             </Form.Item>
             <Form.Item
-              name="costoConsulta"
-              label="Costo de consulta"
+              name="costo"
+              label="Costo"
               rules={[{ required: true, message: "Ingresá el costo" }]}
             >
               <InputNumber min={0} step={500} prefix="$" style={{ width: "100%" }} />
@@ -330,20 +386,43 @@ function MisServiciosInner() {
           maskClosable={!guardando}
         >
           <Form form={formPrac} layout="vertical">
-            <Form.Item
-              name="nombre"
-              label="Nombre"
-              rules={[{ required: true, message: "Ingresá el nombre" }]}
-            >
-              <Input placeholder="Ej: Electrocardiograma" />
-            </Form.Item>
+            {!practicaEnModal && (
+              <Form.Item
+                name="practicaGenericaId"
+                label="Práctica"
+                rules={[{ required: true, message: "Elegí una práctica" }]}
+              >
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder="Elegí una práctica"
+                  loading={genericasCargando}
+                  options={practicasGenericas.map((g) => ({ value: g._id || g.id, label: g.nombre }))}
+                />
+              </Form.Item>
+            )}
           
             <Form.Item
               name="duracionTurnoEnMins"
               label="Duración del turno (minutos)"
-              rules={[{ required: true, message: "Ingresá la duración" }]}
+              rules={[
+                { required: true, message: "Ingresá la duración" },
+                { validator: (_, value) => {
+                    if (value && value % 15 !== 0) {
+                      return Promise.reject(new Error("La duración debe ser múltiplo de 15"));
+                    }
+                    return Promise.resolve();
+                  }
+                }
+              ]}
             >
-              <InputNumber min={5} max={240} step={5} style={{ width: "100%" }} />
+              <InputNumber 
+                min={15} 
+                max={240} 
+                step={15} 
+                style={{ width: "100%" }} 
+                onStep={(val, info) => handleDuracionStep(formPrac, val, info)}
+              />
             </Form.Item>
             <Form.Item
               name="costo"

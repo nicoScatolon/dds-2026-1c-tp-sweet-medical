@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useLocation, Link, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Layout, Menu, Space, Button, Drawer, Grid } from "antd";
+import { Layout, Menu, Space, Button, Drawer, Grid, Badge } from "antd";
 import { useAuth } from "../context/AuthContext";
+import { useCart } from "../context/CartContext";
 import {
   ScheduleOutlined,
   ClockCircleOutlined,
@@ -11,9 +12,14 @@ import {
   SearchOutlined,
   MenuOutlined,
   LogoutOutlined,
+  PushpinOutlined,
+  SettingOutlined,
+  ShoppingCartOutlined,
+  UserOutlined,
 } from "@ant-design/icons";
 import NotificacionesDropdown from "./NotificacionesDropdown";
 import SelectorIdioma from "./SelectorIdioma";
+import MiPerfilDropdown from "./MiPerfilDropdown";
 
 const { Header } = Layout;
 const { useBreakpoint } = Grid;
@@ -43,12 +49,7 @@ const AuthButtons = ({ user, onLogout }) => {
   const navigate = useNavigate();
 
   if (user) {
-    return (
-      <>
-        <span style={{ marginRight: 16 }}>{user.displayName}</span>
-        <Button onClick={onLogout}><LogoutOutlined />{t("navbar.logout")}</Button>
-      </>
-    );
+    return <MiPerfilDropdown />;
   }
 
   return (
@@ -63,11 +64,16 @@ const DrawerAuth = ({ user, onLogout, onClose }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
 
-  const handleNavigate = (path) => { onClose(); navigate(path); };
+  const handleNavigate = (path) => {
+    onClose();
+    navigate(path);
+  };
 
   if (user) {
     return (
-      <Button block danger onClick={onLogout}>{t("navbar.logout")}</Button>
+      <Button block danger onClick={onLogout}>
+        {t("navbar.logout")}
+      </Button>
     );
   }
 
@@ -87,6 +93,7 @@ export default function Navbar() {
   const screens = useBreakpoint();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { user, logout } = useAuth();
+  const { cantidad } = useCart();
 
   const esMobile = !screens.md;
 
@@ -100,7 +107,7 @@ const allItems = [
     key: "/",
     icon: <HomeOutlined />,
     label: <Link to="/">{t("navbar.inicio")}</Link>,
-    roles: ["*"], // siempre visible
+    roles: ["guest", "usuario", "medico"],
   },
   {
     key: "/buscar",
@@ -131,19 +138,40 @@ const allItems = [
     icon: <ClockCircleOutlined />,
     label: <Link to="/mis-servicios">{t("navbar.misServicios")}</Link>,
     roles: ["medico"],
-  }
+  },
+  {
+    key: "/mis-sedes",
+    icon: <PushpinOutlined />,
+    label: <Link to="/mis-sedes">{t("navbar.misSedes")}</Link>,
+    roles: ["medico"],
+  },    
+  {
+    key: "/admin",
+    icon: <SettingOutlined />,
+    label: <Link to="/admin">{t("navbar.admin")}</Link>,
+    roles: ["admin"],
+  },
 ];
 
 const rol = user?.role ?? "guest";
-
 const items = allItems.filter(({ roles }) =>
-  roles.includes("*") || roles.includes(rol)
-);
+  roles.includes("*") || roles.includes(rol));
+
+// En el drawer mobile agregamos "Mi perfil" (en desktop ya está en el dropdown de la esquina).
+const mobileItems = user
+  ? [...items, { key: "/mi-perfil", icon: <UserOutlined />, label: <Link to="/mi-perfil">{t("perfil.titulo")}</Link> }]
+  : items;
+
+// La campana solo aplica a quienes reciben notificaciones.
+const verNotificaciones = rol === "usuario" || rol === "medico";
+
+// El carrito de turnos es solo para pacientes.
+const verCarrito = rol === "usuario";
 
   return (
     <Header
       style={{
-        background: "#fff",
+        background: "#fff", 
         borderBottom: "1px solid #f0f0f0",
         padding: "0 clamp(12px, 4vw, 32px)",
         display: "flex",
@@ -168,7 +196,18 @@ const items = allItems.filter(({ roles }) =>
 
       <Space size="small" style={{ marginLeft: "auto" }}>
         <SelectorIdioma />
-        <NotificacionesDropdown />
+        {verCarrito && (
+          <Badge count={cantidad} size="small">
+            <Button
+              type="text"
+              shape="circle"
+              icon={<ShoppingCartOutlined style={{ fontSize: 16 }} />}
+              onClick={() => navigate("/carrito")}
+              aria-label={t("carrito.titulo")}
+            />
+          </Badge>
+        )}
+        {verNotificaciones && <NotificacionesDropdown />}
         {esMobile
           ? <Button type="text" icon={<MenuOutlined />} onClick={() => setDrawerOpen(true)} />
           : <AuthButtons user={user} onLogout={handleLogout} />
@@ -184,7 +223,7 @@ const items = allItems.filter(({ roles }) =>
       >
         <Menu
           mode="vertical"
-          items={items}
+          items={mobileItems}
           selectedKeys={[location.pathname]}
           onClick={() => setDrawerOpen(false)}
           style={{ borderInlineEnd: "none" }}

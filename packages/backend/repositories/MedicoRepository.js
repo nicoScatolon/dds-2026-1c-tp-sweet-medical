@@ -45,6 +45,10 @@ export class MedicoRepository{
         return await this.#populate(this.model.findOne({ _id: id, eliminado: false }))
     }
 
+    async findByUserId(userId) {
+        return await this.model.findOne({ usuario: userId, eliminado: false })
+    }
+
     async findByFilters(filtros = {}) {
         return await this.#populate(this.model.find(filtros))
     }
@@ -59,13 +63,13 @@ export class MedicoRepository{
             this.model.findByIdAndUpdate(
                 id, 
                 medico, 
-                { new: true, session }
+                { returnDocument: 'after', session }
             )
         );
     }
     
     async delete(id) {
-        return await this.model.findByIdAndUpdate(id, { eliminado: true }, { new: true });
+        return await this.model.findByIdAndUpdate(id, { eliminado: true }, { returnDocument: 'after' });
     }
     async obtenerPorMatricula(matricula) {
         return await MedicoModel.findOne({ matricula, eliminado: false })
@@ -92,7 +96,7 @@ export class MedicoRepository{
             this.model.findByIdAndUpdate(
                 medicoId,
                 { $push: { disponibilidades: disponibilidad} },
-                { new: true }
+                { returnDocument: 'after' }
             )
         );
     }
@@ -103,7 +107,7 @@ export class MedicoRepository{
             this.model.findOneAndUpdate(
                 { _id: medicoId, "disponibilidades._id": dispoId },
                 { $set: { "disponibilidades.$": disponibilidad } },
-                { new: true }
+                { returnDocument: 'after' } 
             )
         );
     }
@@ -113,7 +117,7 @@ export class MedicoRepository{
             this.model.findByIdAndUpdate(
                 medicoId,
                 { $pull: { disponibilidades: { _id: dispoId } } },
-                { new: true, session }
+                { returnDocument: 'after', session }
             )
         );
     }
@@ -122,6 +126,4 @@ export class MedicoRepository{
         const medico = await this.#populate(this.model.findById(medicoId).select("disponibilidades"));
         return medico ? medico.disponibilidades : [];
     }
-
-    
 }

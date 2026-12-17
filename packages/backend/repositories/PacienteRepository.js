@@ -35,18 +35,24 @@ export class PacienteRepository {
             .populate("obraSocial");
     }
 
+    async findByUserId(userId) {
+        return await this.model.findOne({ usuario: userId, eliminado: false })
+            .populate("usuario")
+            .populate("obraSocial");
+    }
+
     async save(paciente) {
         const nuevoPaciente = new this.model(paciente);
         return await nuevoPaciente.save();
     }
 
     async update(id, paciente) {
-        return await this.model.findByIdAndUpdate(id, paciente, { new: true })
+        return await this.model.findByIdAndUpdate(id, paciente, { returnDocument: 'after' })
             .populate("usuario","-password")
             .populate("obraSocial");
     }
 
     async delete(id) {
-        return await this.model.findByIdAndUpdate(id, { eliminado: true }, { new: true });
+        return await this.model.findByIdAndUpdate(id, { eliminado: true }, { returnDocument: 'after' });
     }
 }

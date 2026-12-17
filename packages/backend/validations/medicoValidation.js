@@ -3,6 +3,7 @@ import { objectIdSchema } from "./commonValidations.js"
 import { especialidadBodySchema } from "./especialidadValidation.js";
 import { practicaBodySchema } from "./practicaValidation.js";
 
+
 // MEDICO BODY CONTROLLER
 export const medicoBodySchema = z.object({
     nombre: z.string({
@@ -25,13 +26,11 @@ export const medicoBodySchema = z.object({
 
 export const medicoBodyUpdateSchema = z.object({
     nombre: z.string({
-        required_error: "El nombre es requerido.",
         invalid_type_error: "El nombre debe ser un texto."
-    }).trim().min(1, "El nombre no puede estar vacío."),
+    }).trim().min(1, "El nombre no puede estar vacío.").optional(),
     matricula: z.string({
-        required_error: "La matrícula es requerida.",
         invalid_type_error: "La matrícula debe ser un texto."
-    }).trim().min(1, "La matrícula no puede estar vacía."),
+    }).trim().min(1, "La matrícula no puede estar vacía.").optional(),
     especialidades: z.array(especialidadBodySchema, {
         invalid_type_error: "especialidades debe ser una lista de objetos de especialidad."
     }).default([]),
@@ -39,16 +38,19 @@ export const medicoBodyUpdateSchema = z.object({
         invalid_type_error: "practicas debe ser una lista de objetos de practicas."
     }).default([]),
     sedes: z.array(objectIdSchema, {
-        invalid_type_error: "sedes debe ser una lista de IDs de Mongoose."
+        invalid_type_error: "sedes debe ser una lista de IDs."
     }).default([]),
     disponibilidades: z.array(z.any()).default([]),
     nombreUsuario: z.string({
-        required_error: "El nombre de usuario es requerido.",
         invalid_type_error: "El nombre de usuario debe ser un texto."
-    }).trim().min(1, "El nombre de usuario no puede estar vacío."),
-    password: z.string({
-        invalid_type_error: "La contraseña debe ser un texto."
-    }).min(6, "La contraseña debe tener al menos 6 caracteres.").optional()
+    }).trim().min(1, "El nombre de usuario no puede estar vacío.").optional(),
+    // Contraseña actual: se exige y se verifica antes de permitir el cambio.
+    passwordActual: z.string({
+        invalid_type_error: "La contraseña actual debe ser un texto."
+    }).min(1, "La contraseña actual no puede estar vacía.").optional(),
+    passwordNueva: z.string({
+        invalid_type_error: "La nueva contraseña debe ser un texto."
+    }).min(6, "La nueva contraseña debe tener al menos 6 caracteres.").optional()
 }).strict("No se permiten campos adicionales en la solicitud.");
 
 export const disponibilidadBodySchema = z.object({
@@ -57,13 +59,13 @@ export const disponibilidadBodySchema = z.object({
         invalid_type_error: "El día de la semana debe ser un número."
     }).int().min(0, "El día de la semana debe ser entre 0 y 6").max(6, "El día de la semana debe ser entre 0 y 6"),
     horaDesde: z.string({
-        required_error: "La horaDesde es requerida.",
-        invalid_type_error: "La horaDesde debe ser un texto."
-    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La horaDesde debe tener el formato HH:mm (ej: 08:30)"),
+        required_error: "La hora de inicio es requerida.",
+        invalid_type_error: "La hora de inicio debe ser un texto."
+    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La hora de inicio debe tener el formato HH:mm (ej: 08:30)"),
     horaHasta: z.string({
-        required_error: "La horaHasta es requerida.",
-        invalid_type_error: "La horaHasta debe ser un texto."
-    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La horaHasta debe tener el formato HH:mm (ej: 17:00)"),
+        required_error: "La hora de finalización es requerida.",
+        invalid_type_error: "La hora de finalización debe ser un texto."
+    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La hora de finalización debe tener el formato HH:mm (ej: 17:00)"),
     sede: objectIdSchema,
     especialidades: z.array(objectIdSchema).optional().default([]),
     practicas: z.array(objectIdSchema).optional().default([])
@@ -83,27 +85,48 @@ export const updateDisponibilidadBodySchema = z.object({
     practicas: z.array(objectIdSchema).optional()
 })
 
-// Schema para AGREGAR servicios (arrays, usado en POST)
-export const serviciosBodySchema = z.object({
-    especialidades: z.array(especialidadBodySchema, {
-        invalid_type_error: "Las especialidades deben ser una lista."
-    }).default([]),
-    practicas: z.array(practicaBodySchema, {
-        invalid_type_error: "Las prácticas deben ser una lista."
-    }).default([])
-}).refine(data => data.especialidades.length > 0 || data.practicas.length > 0, {
-    message: "Debe proporcionar al menos una especialidad o una práctica.",
-    path: ["especialidades", "practicas"]
+// Schemas internos del body para agregar un servicio (el back inyecta nombre/codigo desde la genérica)
+const especialidadServicioBodySchema = z.object({
+    especialidadGenericaId: objectIdSchema,
+    duracionTurnoEnMins: z.number({
+        required_error: "La duración del turno es requerida.",
+        invalid_type_error: "La duración del turno debe ser un número."
+    }).int().positive().multipleOf(15),
+    costo: z.number({
+        required_error: "El costo es requerido.",
+        invalid_type_error: "El costo debe ser un número."
+    }).nonnegative()
 });
+
+const practicaServicioBodySchema = z.object({
+    practicaGenericaId: objectIdSchema,
+    duracionTurnoEnMins: z.number({
+        required_error: "La duración del turno es requerida.",
+        invalid_type_error: "La duración del turno debe ser un número."
+    }).int().positive().multipleOf(15),
+    costo: z.number({
+        required_error: "El costo es requerido.",
+        invalid_type_error: "El costo debe ser un número."
+    }).positive()
+});
+
+// Schema para AGREGAR un único servicio (POST) — exactamente uno de los dos debe estar presente
+export const agregarServicioBodySchema = z.object({
+    especialidad: especialidadServicioBodySchema.nullable().default(null),
+    practica:     practicaServicioBodySchema.nullable().default(null)
+}).refine(
+    data => (data.especialidad !== null) !== (data.practica !== null),
+    { message: "Debe proporcionar exactamente uno de 'especialidad' o 'practica', no ambos ni ninguno." }
+);
 
 // Schema para MODIFICAR un servicio — exactamente uno de los dos IDs debe ser no-null
 export const modificarServicioBodySchema = z.object({
     especialidadId: objectIdSchema.nullable().default(null),
     practicaId:     objectIdSchema.nullable().default(null),
     // Campos modificables (nombre y codigo no se pueden cambiar en hijas, solo en la genérica)
-    duracionTurnoEnMins: z.number({ invalid_type_error: "duracionTurnoEnMins debe ser un número." })
+    duracionTurnoEnMins: z.number({ invalid_type_error: "La duración del turno debe ser un número." })
         .int().positive().multipleOf(15).optional(),
-    costo: z.number({ invalid_type_error: "costo debe ser un número." }).nonnegative().optional()
+    costo: z.number({ invalid_type_error: "El costo debe ser un número." }).nonnegative().optional()
 }).refine(
     data => (data.especialidadId !== null) !== (data.practicaId !== null),
     { message: "Debe proporcionar exactamente uno de 'especialidadId' o 'practicaId', no ambos ni ninguno." }
@@ -148,13 +171,13 @@ export const disponibilidadDomainSchema = z.object({
         invalid_type_error: "El día de la semana debe ser un número."
     }).int().min(0, "El día de la semana debe ser entre 0 y 6").max(6, "El día de la semana debe ser entre 0 y 6"),
     horaDesde: z.string({
-        required_error: "La horaDesde es requerida.",
-        invalid_type_error: "La horaDesde debe ser un texto."
-    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La horaDesde debe tener el formato HH:mm"),
+        required_error: "La hora de inicio es requerida.",
+        invalid_type_error: "La hora de inicio debe ser un texto."
+    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La hora de inicio debe tener el formato HH:mm"),
     horaHasta: z.string({
-        required_error: "La horaHasta es requerida.",
-        invalid_type_error: "La horaHasta debe ser un texto."
-    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La horaHasta debe tener el formato HH:mm"),
+        required_error: "La hora de finalización es requerida.",
+        invalid_type_error: "La hora de finalización debe ser un texto."
+    }).regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "La hora de finalización debe tener el formato HH:mm"),
     sede: z.any({
         required_error: "La sede es requerida."
     })

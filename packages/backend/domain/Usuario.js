@@ -1,13 +1,14 @@
 import { usuarioDomainSchema } from "../validations/usuarioValidation.js";
 
 export class Usuario {
-    constructor({ nombreUsuario, password }) {
-        const valid = usuarioDomainSchema.parse({ nombreUsuario, password });
+    constructor({ nombreUsuario, password, TipoUsuario }) {
+        const valid = usuarioDomainSchema.parse({ nombreUsuario, password, TipoUsuario });
         
         this.idioma = 'es';
-        // _id
+
         this.nombreUsuario = valid.nombreUsuario;
         this.password = valid.password;
+        this.TipoUsuario = valid.TipoUsuario;
         this.eliminado = false;
     }
 }

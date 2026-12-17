@@ -17,6 +17,7 @@ export class TurnoRepository {
             .populate("sede")
             .populate('especialidad')
             .populate('practica')
+            .populate('historialEstados')
     }
 
     async findAll(filtros = {}) {
@@ -45,7 +46,7 @@ export class TurnoRepository {
             medico: medicoId, // estaba como medico id, pero el turno tiene atributo medico
             estado: EstadoTurno.DISPONIBLE,
             fechaHora: {
-                $gte: fechaTurno,
+                $gt: fechaTurno,
                 $lt: fechaMaximo
             }
         }).sort({ fechaHora: 1 })
@@ -86,7 +87,7 @@ export class TurnoRepository {
             historialEstados: turno.historialEstados,
             costo: turno.costo,
             disponibilidad: getId(turno.disponibilidad),
-            refrescarAnteriores: turno.refrescarAnteriores,
+            modificado: turno.modificado,
             solicitudCambio: turno.solicitudCambio
         };
     }
@@ -99,7 +100,37 @@ export class TurnoRepository {
 
     async update(id, turnoModificado) {
         const persistenceTurno = this._toPersistence(turnoModificado);
-        return await this.model.findByIdAndUpdate(id, persistenceTurno, { new: true });
+        return await this.model.findByIdAndUpdate(id, persistenceTurno, { returnDocument: 'after' });
+    }
+
+        async findByMedicoAndFechaHora(medicoId, fechaHora) {
+        return await this.model.findOne({
+            medico: medicoId,
+            fechaHora: fechaHora
+        });
+    }
+
+    /**
+     * Update ATÓMICO condicionado a que el turno siga DISPONIBLE.
+     * Devuelve el turno actualizado, o null si otro proceso ya lo tomó
+     * (control de concurrencia: la transición DISPONIBLE -> X es atómica en Mongo).
+     */
+    async updateSiDisponible(id, turnoModificado) {
+        const persistenceTurno = this._toPersistence(turnoModificado);
+        return await this.model.findOneAndUpdate(
+            { _id: id, estado: EstadoTurno.DISPONIBLE },
+            persistenceTurno,
+            { returnDocument: 'after' }
+        );
+    }
+
+    /** Libera turnos dejándolos DISPONIBLE otra vez (para revertir reservas parciales). */
+    async liberarTurnos(ids) {
+        if (!ids?.length) return;
+        return await this.model.updateMany(
+            { _id: { $in: ids } },
+            { $set: { estado: EstadoTurno.DISPONIBLE, paciente: null, costo: null, modificado: false } }
+        );
     }
 
     async updateMany(ids, datosAActualizar) {
@@ -189,7 +220,7 @@ export class TurnoRepository {
 
             {
                 $lookup: {
-                    from: esEspecialidad ? 'especialidads' : 'practicas',
+                    from: esEspecialidad ? 'especialidades' : 'practicas',
                     let: { ids: { $ifNull: [esEspecialidad ? '$especialidad' : '$practica', []] } },
                     pipeline: [
                         {
@@ -258,6 +289,8 @@ export class TurnoRepository {
             } else {
                 match.estado = filtros.estado;
             }
+        } else {
+            match.estado = { $ne: EstadoTurno.COMBINADO };
         }
 
         if (filtros.paciente) {
@@ -294,7 +327,14 @@ export class TurnoRepository {
             match.fechaHora = {};
             if (filtros.desde) match.fechaHora.$gte = filtros.desde;
             if (filtros.hasta) match.fechaHora.$lte = filtros.hasta;
-            }
+        }
+
+        // Filtro adicional: solo devolver turnos que tengan al menos una especialidad o una práctica
+        match.$or = [
+            { 'especialidad.0': { $exists: true } },
+            { 'practica.0': { $exists: true } }
+        ];
+
         return match;
     }
     async obtenerCombinados(turno) {
@@ -314,5 +354,15 @@ export class TurnoRepository {
         if (!turnos || turnos.length === 0) return [];
         const persistenceTurnos = turnos.map(t => this._toPersistence(t));
         return await this.model.insertMany(persistenceTurnos);
+    }
+
+    async deleteAllDisponiblesBefore(fecha){
+        // me tiene que llegar la fecha con la hora en 23:59 para que borre ese dia incluido
+        const resultado = await this.model.deleteMany({
+            estado: EstadoTurno.DISPONIBLE,
+            fechaHora: { $lt: fecha } // menor que pero no inclusive
+        });
+        // resultado devolverá un objeto con este formato: { acknowledged: true, deletedCount: 50 }
+        return resultado;
     }
 }
